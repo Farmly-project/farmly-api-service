@@ -6,6 +6,8 @@ import apiRoutes from "./routes";
 import { AppError } from "./utils/appError";
 import { globalErrorHandler } from "./middlewares/errorHandler";
 
+import swaggerUi from "swagger-ui-express";
+import swaggerDocument from "./swagger-output.json";
 const app: Application = express();
 
 // 1. Bảo mật HTTP Headers & CORS
@@ -38,6 +40,7 @@ app.get("/health", (_req: Request, res: Response) => {
 // 5. Định tuyến RESTful API chính (/api/v1)
 app.use("/api/v1", apiRoutes);
 
+app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerDocument));
 // 6. Bắt lỗi 404 cho các route không tồn tại
 app.use((req, res, next) => {
   next(new AppError(`Không tìm thấy đường dẫn ${req.originalUrl}`, 404));
