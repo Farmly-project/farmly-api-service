@@ -206,62 +206,38 @@ export class PaymentService {
   // ============================================================================
   // 2. XỬ LÝ WEBHOOK IPN TỪ PAYOS (POST /api/v1/payments/webhook/payos)
   // ============================================================================
-  async handlePayosWebhook(webhookBody: any) {
-    // 1. Xác thực chữ ký điện tử (HMAC-SHA256) từ PayOS
-    let verifiedData: any;
-    try {
-      verifiedData = payos.webhooks.verify(webhookBody);
-    } catch (err: any) {
-      throw new AppError(
-        "Chữ ký Webhook PayOS không hợp lệ (Invalid Signature)",
-        400,
-      );
-    }
-
-    const payosOrderCode = Number(verifiedData.orderCode);
-
-    // PayOS thường gửi orderCode = 123 khi bấm "Kiểm tra Webhook" trên Dashboard
-    const payment =
-      await this.paymentRepo.findPaymentByPayosOrderCode(payosOrderCode);
-    if (!payment) {
-      return {
-        acknowledged: true,
-        message: `Webhook nhận thành công (không có giao dịch nội bộ khớp orderCode ${payosOrderCode})`,
-      };
-    }
-
-    // 2. Chống xử lý trùng lặp (Idempotency) nếu PayOS gọi lại nhiều lần
+  // ============================================================================
+  // HÀM DÙNG CHUNG: CHỐT GIAO DỊCH THÀNH CÔNG & KÍCH HOẠT NGHIỆP VỤ (FEFO / GÓI)
+  // ============================================================================
+  private async settleSuccessfulPayment(
+    payment: any,
+    params: {
+      amountReceived: number;
+      transactionId: string;
+      rawPayload: any;
+      source: "WEBHOOK" | "DIRECT_SYNC";
+    },
+  ) {
+    // 1. Chống xử lý trùng lặp (Idempotency)
     if (payment.status === "paid") {
       return {
         acknowledged: true,
         payment_id: payment.id,
+        status: "paid",
+        transaction_id: payment.transaction_id,
         message: "Giao dịch đã được xác nhận thanh toán trước đó",
       };
     }
 
-    // 3. Kiểm tra trạng thái giao dịch & số tiền chuyển khoản
-    const isSuccessCode =
-      webhookBody.code === "00" && verifiedData.code === "00";
-    if (!isSuccessCode) {
-      await this.paymentRepo.updatePayment(payment.id, {
-        status: "failed",
-        gateway_response: webhookBody,
-      });
-      return {
-        acknowledged: true,
-        payment_id: payment.id,
-        message: "Ghi nhận thanh toán thất bại",
-      };
-    }
-
-    if (Number(verifiedData.amount) < Number(payment.amount)) {
+    // 2. Đối soát số tiền thực nhận
+    if (Number(params.amountReceived) < Number(payment.amount)) {
       await this.paymentRepo.writeActivityLog(
         null,
         "PAYMENT_AMOUNT_MISMATCH",
         "payments",
         payment.id,
         { expected: payment.amount },
-        { received: verifiedData.amount, webhook: webhookBody },
+        { received: params.amountReceived, payload: params.rawPayload },
       );
       throw new AppError(
         "Số tiền thanh toán thực tế nhỏ hơn giá trị giao dịch",
@@ -269,16 +245,15 @@ export class PaymentService {
       );
     }
 
-    // 4. Cập nhật trạng thái giao dịch sang 'paid'
-    const transactionId = verifiedData.reference || `PAYOS-${payosOrderCode}`;
+    // 3. Cập nhật trạng thái giao dịch sang 'paid'
     const updatedPayment = await this.paymentRepo.updatePayment(payment.id, {
       status: "paid",
-      transaction_id: transactionId,
+      transaction_id: params.transactionId,
       paid_at: new Date().toISOString(),
-      gateway_response: webhookBody,
+      gateway_response: params.rawPayload,
     });
 
-    // 5. Kích hoạt luồng nghiệp vụ tương ứng (Đơn hàng lẻ hoặc Gói định kỳ)
+    // 4. Kích hoạt luồng nghiệp vụ tương ứng (Đơn hàng lẻ hoặc Gói định kỳ)
     if (payment.order_id) {
       await this.fulfillPaidOrder(payment.order_id, payment.amount);
     } else if (payment.subscription_id) {
@@ -290,14 +265,14 @@ export class PaymentService {
 
     await this.paymentRepo.writeActivityLog(
       null,
-      "PAYOS_WEBHOOK_PAID",
+      `PAYOS_${params.source}_PAID`,
       "payments",
       payment.id,
       { status: "pending" },
       {
         status: "paid",
-        transaction_id: transactionId,
-        payos_order_code: payosOrderCode,
+        transaction_id: params.transactionId,
+        payos_order_code: payment.payos_order_code,
       },
     );
 
@@ -305,8 +280,106 @@ export class PaymentService {
       acknowledged: true,
       payment_id: updatedPayment.id,
       status: updatedPayment.status,
-      transaction_id: transactionId,
+      transaction_id: params.transactionId,
     };
+  }
+
+  // Đồng bộ chủ động từ API PayOS cho giao dịch đang 'pending'
+  private async syncPendingPayosPayment(payment: any) {
+    if (
+      payment.status !== "pending" ||
+      payment.payment_method !== "payos" ||
+      !payment.payos_order_code
+    ) {
+      return payment;
+    }
+
+    try {
+      const liveInfo: any = await payos.paymentRequests.get(
+        Number(payment.payos_order_code),
+      );
+
+      if (liveInfo?.status === "PAID") {
+        const transactionId =
+          liveInfo.transactions?.[0]?.reference ||
+          `SYNC-${payment.payos_order_code}`;
+
+        await this.settleSuccessfulPayment(payment, {
+          amountReceived: Number(liveInfo.amountPaid || payment.amount),
+          transactionId,
+          rawPayload: liveInfo,
+          source: "DIRECT_SYNC",
+        });
+
+        return await this.paymentRepo.findPaymentById(payment.id);
+      }
+
+      if (liveInfo?.status === "CANCELLED" || liveInfo?.status === "EXPIRED") {
+        await this.paymentRepo.updatePayment(payment.id, {
+          status: "failed",
+          gateway_response: liveInfo,
+        });
+        return await this.paymentRepo.findPaymentById(payment.id);
+      }
+    } catch {
+      // Giữ nguyên trạng thái từ DB nếu tạm thời không gọi được API PayOS
+    }
+
+    return payment;
+  }
+
+  // ============================================================================
+  // 2. XỬ LÝ WEBHOOK IPN TỪ PAYOS (POST /api/v1/payments/webhook/payos)
+  // ============================================================================
+  async handlePayosWebhook(webhookBody: any) {
+    // 1. Xác thực chữ ký điện tử (HMAC-SHA256) từ PayOS (bổ sung await)
+    let verifiedData: any;
+    try {
+      verifiedData = await payos.webhooks.verify(webhookBody);
+    } catch {
+      throw new AppError(
+        "Chữ ký Webhook PayOS không hợp lệ (Invalid Signature)",
+        400,
+      );
+    }
+
+    const payosOrderCode = Number(verifiedData.orderCode);
+
+    // PayOS gửi orderCode = 123 khi bấm "Kiểm tra Webhook" trên Dashboard
+    const payment =
+      await this.paymentRepo.findPaymentByPayosOrderCode(payosOrderCode);
+    if (!payment) {
+      return {
+        acknowledged: true,
+        message: `Webhook nhận thành công (không có giao dịch nội bộ khớp orderCode ${payosOrderCode})`,
+      };
+    }
+
+    // 2. Kiểm tra mã trạng thái giao dịch từ PayOS
+    const isSuccessCode =
+      webhookBody.code === "00" && verifiedData.code === "00";
+    if (!isSuccessCode) {
+      if (payment.status === "pending") {
+        await this.paymentRepo.updatePayment(payment.id, {
+          status: "failed",
+          gateway_response: webhookBody,
+        });
+      }
+      return {
+        acknowledged: true,
+        payment_id: payment.id,
+        message: "Ghi nhận thanh toán thất bại",
+      };
+    }
+
+    // 3. Chốt giao dịch thành công
+    const transactionId = verifiedData.reference || `PAYOS-${payosOrderCode}`;
+    return await this.settleSuccessfulPayment(payment, {
+      amountReceived: Number(verifiedData.amount),
+      transactionId,
+      rawPayload: webhookBody,
+      source: "WEBHOOK",
+    });
   }
 
   private async fulfillPaidOrder(orderId: number, amount: number) {
@@ -315,7 +388,6 @@ export class PaymentService {
 
     if (order.status === "pending") {
       try {
-        // Kích hoạt trừ kho tự động theo lô FEFO (UC01) ngay khi thanh toán thành công
         await this.paymentRepo.executeAllocateFefoRpc(order.id);
         await this.paymentRepo.confirmOrderAfterPayment(order.id);
 
@@ -327,8 +399,6 @@ export class PaymentService {
           "info",
         );
       } catch (fefoError: any) {
-        // Trường hợp hết hàng đột xuất trong lúc khách đang quét QR:
-        // Giữ nguyên payment = 'paid' và báo Sales xử lý (UC29) thay vì làm lỗi HTTP 500 Webhook
         await this.paymentRepo.writeActivityLog(
           null,
           "AUTO_FEFO_SHORTAGE_AFTER_PAYMENT",
@@ -391,8 +461,14 @@ export class PaymentService {
             status: "failed",
             gateway_response: query,
           });
+          paymentInfo = await this.paymentRepo.findPaymentById(payment.id);
+        } else {
+          // Đồng bộ ngay trạng thái với PayOS phòng trường hợp webhook chưa tới kịp
+          const fullPayment = await this.paymentRepo.findPaymentById(
+            payment.id,
+          );
+          paymentInfo = await this.syncPendingPayosPayment(fullPayment);
         }
-        paymentInfo = await this.paymentRepo.findPaymentById(payment.id);
       }
     }
 
@@ -436,46 +512,8 @@ export class PaymentService {
       );
     }
 
-    // Đồng bộ trực tiếp với PayOS nếu giao dịch vẫn đang 'pending' (hữu ích khi test local chưa mở ngrok)
-    if (
-      payment.status === "pending" &&
-      payment.payment_method === "payos" &&
-      payment.payos_order_code
-    ) {
-      try {
-        const liveInfo: any = await payos.paymentRequests.get(
-          Number(payment.payos_order_code),
-        );
-        if (liveInfo?.status === "PAID") {
-          await this.handlePayosWebhook({
-            code: "00",
-            desc: "success",
-            data: {
-              orderCode: Number(payment.payos_order_code),
-              amount: Number(liveInfo.amountPaid || payment.amount),
-              reference:
-                liveInfo.transactions?.[0]?.reference ||
-                `SYNC-${payment.payos_order_code}`,
-              code: "00",
-              desc: "success",
-            },
-            signature: "SYNC_FALLBACK",
-          });
-          payment = await this.paymentRepo.findPaymentById(paymentId);
-        } else if (
-          liveInfo?.status === "CANCELLED" ||
-          liveInfo?.status === "EXPIRED"
-        ) {
-          await this.paymentRepo.updatePayment(payment.id, {
-            status: "failed",
-            gateway_response: liveInfo,
-          });
-          payment = await this.paymentRepo.findPaymentById(paymentId);
-        }
-      } catch {
-        // Bỏ qua nếu không gọi được API đồng bộ trực tiếp, giữ nguyên trạng thái từ DB
-      }
-    }
+    // Đồng bộ trực tiếp với PayOS nếu giao dịch vẫn đang 'pending'
+    payment = await this.syncPendingPayosPayment(payment);
 
     return {
       id: payment.id,
