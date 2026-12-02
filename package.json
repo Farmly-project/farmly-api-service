@@ -1,31 +1,57 @@
 {
-  "name": "farmly-web-client",
+  "name": "farmly-api-service",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "Backend RESTful API cho hệ thống thương mại điện tử nông sản sạch Farmly",
+  "main": "dist/server.js",
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "scripts": {
-    "start": "node src/server.js",
-    "dev": "nodemon src/server.js"
+    "dev": "tsx watch src/server.ts",
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "start": "node dist/server.js"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Farmly-project/farmly-web-client.git"
+    "url": "git+https://github.com/Farmly-project/farmly-api-service.git"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "type": "commonjs",
   "bugs": {
-    "url": "https://github.com/Farmly-project/farmly-web-client/issues"
+    "url": "https://github.com/Farmly-project/farmly-api-service/issues"
   },
-  "homepage": "https://github.com/Farmly-project/farmly-web-client#readme",
+  "homepage": "https://github.com/Farmly-project/farmly-api-service#readme",
   "dependencies": {
-    "@supabase/supabase-js": "^2.119.0",
+    "@payos/node": "^2.0.6",
+    "@supabase/supabase-js": "^2.119.2",
     "cors": "^2.8.6",
     "dotenv": "^18.0.10",
-    "express": "^5.3.0"
+    "exceljs": "^4.4.0",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.5",
+    "helmet": "^8.3.0",
+    "morgan": "^1.12.1",
+    "multer": "^2.5.0",
+    "node-cron": "^4.6.0",
+    "qrcode": "^1.5.4",
+    "swagger-ui-express": "^5.0.1",
+    "yamljs": "^0.3.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "nodemon": "^3.1.14"
+    "@types/cors": "^2.8.19",
+    "@types/express": "^5.0.6",
+    "@types/morgan": "^1.9.10",
+    "@types/multer": "^2.3.0",
+    "@types/node": "^26.6.10",
+    "@types/qrcode": "^1.5.6",
+    "@types/swagger-ui-express": "^4.1.8",
+    "@types/yamljs": "^0.2.34",
+    "nodemon": "^3.1.14",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
   }
 }
